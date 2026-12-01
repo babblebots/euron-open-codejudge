@@ -1,0 +1,190 @@
+# Babblebots production: Euron on one t4g.large (2 CPUs, 8 GB) behind an
+# Application Load Balancer, with its database in RDS.
+# Derived from deploy/babblebots/staging/compose.yaml. Differences: no postgres
+# (RDS) and no caddy (the load balancer terminates HTTPS and hides /internal/* and
+# /metrics); the api publishes its port for the load balancer; the judge gets the
+# fork's own ceilings back; container logs go to CloudWatch.
+# Redis stays a container: the judge reaches the queue over the internal `judge`
+# network, which has no route out. The queue holds no lasting data (see runbook).
+# .env is written by render-env.sh from SSM Parameter Store; never commit it.
+name: euron
+
+# CloudWatch log group /euron/prod. The Docker daemon, not the container, signs the
+# calls with the machine's role. Non-blocking: a CloudWatch outage must not stall a
+# container. `docker compose logs` still works (Docker keeps a local copy).
+x-logging: &logging
+  driver: awslogs
+  options:
+    awslogs-region: ap-south-1
+    awslogs-group: /euron/prod
+    tag: "{{.Name}}"
+    mode: non-blocking
+    max-buffer-size: 4m
+
+x-api-env: &api-env
+  ENVIRONMENT: production
+  CODEJUDGE_CLOUD: aws
+  LOG_LEVEL: INFO
+  PORT: "8080"
+  # RDS, TLS required. ssl=require encrypts without checking the server certificate;
+  # the database has no route from the internet.
+  DATABASE_URL: postgresql+asyncpg://codejudge:${POSTGRES_PASSWORD}@${DB_HOST:?DB_HOST missing, run render-env.sh}:5432/codejudge?ssl=require
+  REDIS_URL: redis://redis:6379/0
+  SESSION_SECRET: ${SESSION_SECRET}
+  INVITE_TOKEN_PEPPER: ${INVITE_TOKEN_PEPPER}
+  LOCAL_MASTER_KEY: ${LOCAL_MASTER_KEY}
+  JUDGE_TOKEN: ${JUDGE_TOKEN}
+  KEY_MODE: local
+  STORAGE: s3
+  OBJECTS_BUCKET: ${OBJECTS_BUCKET}
+  AWS_REGION: ap-south-1
+  COOKIE_SECURE: "true"
+  # Trust X-Forwarded-For only from the load balancer's addresses: the VPC CIDR
+  # (infra/terraform/envs/babblebots-prod, 10.41.0.0/16). Not "*": the load balancer
+  # appends to a header the client sent, and uvicorn would then believe the client's
+  # first entry, which would let anyone forge the address the login and submit rate
+  # limits are keyed on.
+  FORWARDED_ALLOW_IPS: "10.41.0.0/16"
+  # The candidate interview room calls the API from the browser.
+  CORS_ORIGINS: ${CORS_ORIGINS}
+  PUBLIC_URL: https://${EURON_HOSTNAME}
+  # Production mode refuses MAIL_BACKEND=log. Nothing is ever sent: Babblebots
+  # invites with deliver_email=false (the fork patch), and no relay listens here.
+  MAIL_BACKEND: smtp
+  SMTP_HOST: 127.0.0.1
+  SMTP_PORT: "25"
+
+services:
+  # noeviction: queued judge jobs must never be evicted to make room for a cache entry.
+  redis:
+    image: redis:7.4.6-alpine
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction", "--appendonly", "yes"]
+    volumes: [redisdata:/data]
+    networks: [default, judge]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+    logging: *logging
+
+  migrate:
+    image: ${REGISTRY}/euron-api:${TAG}
+    command: ["migrate"]
+    environment: { <<: *api-env }
+    read_only: true
+    tmpfs: ["/tmp:uid=10001,gid=10001"]
+    healthcheck: { disable: true }
+    restart: "no"
+    logging: *logging
+
+  # Published on the host for the load balancer; the machine's security group lets
+  # only the load balancer reach port 8080.
+  api:
+    image: ${REGISTRY}/euron-api:${TAG}
+    command: ["serve", "--host", "0.0.0.0", "--port", "8080"]
+    environment: { <<: *api-env }
+    ports: ["8080:8080"]
+    read_only: true
+    tmpfs: ["/tmp:uid=10001,gid=10001"]
+    networks: [default, judge]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).status == 200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+    logging: *logging
+
+  worker:
+    image: ${REGISTRY}/euron-api:${TAG}
+    command: ["worker"]
+    environment: { <<: *api-env }
+    read_only: true
+    tmpfs: ["/tmp:uid=10001,gid=10001"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9464/metrics', timeout=2).status == 200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 15s
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+    logging: *logging
+
+  # One judge. Security settings exactly as upstream: every capability dropped,
+  # no new privileges, the judge seccomp profile, read-only root. On the internal
+  # `judge` network it reaches the api and redis only: no database, no S3, no
+  # internet, no instance metadata.
+  # Ceilings are the fork's own (deploy/compose/compose.yaml): 4 GB memory limit,
+  # 1 GB package cache, 1 GB scratch space (tmpfs counts against the memory limit).
+  # On the 8 GB machine that leaves about 4 GB for the OS, api, worker, web
+  # (about 0.4 GB at rest) and Redis (capped at 256 MB).
+  judge:
+    image: ${REGISTRY}/euron-judge:${TAG}
+    environment:
+      ENVIRONMENT: production
+      LOG_LEVEL: INFO
+      API_INTERNAL_URL: http://api:8080
+      REDIS_URL: redis://redis:6379/0
+      JUDGE_TOKEN: ${JUDGE_TOKEN}
+      WORK_DIR: /tmp/judge
+      CACHE_DIR: /var/cache/codejudge
+      CACHE_MAX_BYTES: "1000000000"
+      LANGUAGES_FILE: /etc/euron/languages.yaml
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./judge-seccomp.json
+    read_only: true
+    volumes:
+      - ./languages.yaml:/etc/euron/languages.yaml:ro
+    tmpfs:
+      - /tmp:exec,size=1g,uid=10001,gid=10001,mode=0700
+      - /var/cache/codejudge:size=1200m,uid=10001,gid=10001,mode=0700
+    pids_limit: 512
+    # nsjail gives each run a 64 MB stack (RLIMIT_STACK, soft and hard). Docker on
+    # Amazon Linux starts containers with a lower hard stack limit, so that setrlimit
+    # is refused and every submission is IE ("Couldn't launch the child process").
+    # Docker Desktop has no such cap, which is why this never shows locally.
+    ulimits:
+      stack: { soft: 8388608, hard: -1 }
+    mem_limit: 4g
+    cpus: 2
+    networks: [judge]
+    depends_on:
+      api: { condition: service_healthy }
+    restart: unless-stopped
+    logging: *logging
+
+  # Euron's own staff UI. Not published: reach it with an SSM port forward.
+  web:
+    image: ${REGISTRY}/euron-web:${TAG}
+    environment:
+      API_INTERNAL_URL: http://api:8080
+      PORT: "3000"
+    ports: ["127.0.0.1:3000:3000"]
+    read_only: true
+    tmpfs:
+      - /tmp:uid=1000,gid=1000
+      - /app/.next/cache:uid=1000,gid=1000
+    depends_on:
+      api: { condition: service_healthy }
+    restart: unless-stopped
+    logging: *logging
+
+networks:
+  default:
+  # Only the api, redis and the judge: a compromised judge sees nothing else.
+  judge:
+    internal: true
+
+volumes:
+  redisdata:
